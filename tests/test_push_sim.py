@@ -173,3 +173,30 @@ def test_map_fingerprint_changes_with_content():
         handle.write('{"features": [1]}')
     fp2 = PS.map_fingerprint(tmp)
     assert fp2["digest"] != fp1["digest"]
+
+
+def test_truck_trailer_is_towed_and_lags_in_a_turn():
+    """Trailer heading lags the tractor heading on an arc (it is not rigid)."""
+    truck = VEHICLE.get(VEHICLE.TRUCK)
+    radius = 15.0
+    path = []
+    phi = 0.0
+    for i in range(200):
+        path.append((radius * math.sin(phi), radius * (1.0 - math.cos(phi)),
+                     phi))
+        phi += 0.02
+    trailers = PS.trailer_poses(path, truck)
+    assert len(trailers) == len(path)
+    # straight start: trailer aligned; later in the turn it trails the tractor
+    assert abs(trailers[0][2] - path[0][2]) < 1e-9
+    lag = abs(PS._wrap(path[-1][2] - trailers[-1][2]))
+    assert lag > math.radians(10.0), math.degrees(lag)
+    # hinge-to-axle distance is preserved along the tow
+    la = truck["trailer_hinge_offset"]
+    l2 = truck["trailer_hinge_to_axle"]
+    for (x, y, psi), (tx, ty, tpsi) in zip(path, trailers):
+        hx, hy = x + la * math.cos(psi), y + la * math.sin(psi)
+        assert abs(math.hypot(hx - tx, hy - ty) - l2) < 1e-6
+    # two boxes per pose (tractor + trailer)
+    frames = PS.sweep_frames(path, truck)
+    assert len(frames) == 2 * len(path)

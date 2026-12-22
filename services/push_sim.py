@@ -239,12 +239,71 @@ def path_metrics(path):
     }
 
 
+def trailer_poses(points, params):
+    """Towed trailer rear-axle poses [(x, y, heading)] for a tractor trajectory.
+
+    A tractor-trailer's trailer does NOT share the tractor's heading in a turn.
+    core.mawan._vehicle_boxes draws the trailer aligned with the tractor -- fine
+    for the single-pose start/goal checks (the rig is straight there), but along
+    a turning path it puts the trailer box up to metres away from where the
+    trailer really is.  This integrates the standard kinematic tow: the trailer
+    rear axle is dragged behind the hinge at the fixed hitch-to-axle distance.
+
+    points: [(x, y, yaw)] of the tractor rear-axle centre, forward travel.
+    """
+    pts = list(points or ())
+    if not pts:
+        return []
+    la = float(params.get("trailer_hinge_offset", 0.459))
+    l2 = float(params.get("trailer_hinge_to_axle", 9.83))
+    x0, y0, psi0 = (float(pts[0][0]), float(pts[0][1]), float(pts[0][2]))
+    hx = x0 + la * math.cos(psi0)
+    hy = y0 + la * math.sin(psi0)
+    ax = hx - l2 * math.cos(psi0)
+    ay = hy - l2 * math.sin(psi0)
+    out = [(ax, ay, psi0)]
+    for pose in pts[1:]:
+        x, y, psi = float(pose[0]), float(pose[1]), float(pose[2])
+        hx = x + la * math.cos(psi)
+        hy = y + la * math.sin(psi)
+        dx, dy = hx - ax, hy - ay
+        dist = math.hypot(dx, dy)
+        if dist < 1e-9:
+            th = out[-1][2]
+        else:
+            ax = hx - l2 * dx / dist
+            ay = hy - l2 * dy / dist
+            th = math.atan2(dy, dx)
+        out.append((ax, ay, th))
+    return out
+
+
+def _truck_boxes(pose, params, trailer_pose):
+    """Tractor + trailer boxes for one pose with the trailer at trailer_pose."""
+    safety = float(params.get("safety", 0.20))
+    length = float(params.get("length", 6.369))
+    width = float(params.get("width", 2.80))
+    rear_axle = float(params.get("rear_axle_to_rear", 0.932))
+    tractor = C._corners(pose, length - rear_axle + safety,
+                         rear_axle + safety, width * 0.5 + safety)
+    trailer_length = float(params.get("trailer_length", 14.136))
+    trailer_width = float(params.get("trailer_width", 2.72))
+    trailer_rear = float(params.get("trailer_rear_axle_to_rear", 3.45))
+    trailer = C._corners(
+        trailer_pose,
+        trailer_length - trailer_rear + safety,
+        trailer_rear + safety,
+        trailer_width * 0.5 + safety)
+    return [tractor, trailer]
+
+
 def sweep_frames(points, params, max_frames=4000):
     """Per-pose vehicle footprint boxes for a trajectory [(x, y, yaw), ...].
 
-    Uses core.mawan._vehicle_boxes so the box is the same envelope (including
-    the profile's safety margin) the generator and the planner check.  A long
-    trajectory is strided down to max_frames boxes; the first and last poses
+    Same envelope as core.mawan._vehicle_boxes (profile + safety margin); for
+    the tractor-trailer the trailer is TOWED along the trajectory
+    (trailer_poses) instead of being drawn aligned with the tractor.  A long
+    trajectory is strided down to max_frames poses; the first and last poses
     are always kept.
     """
     pts = list(points or ())
@@ -255,6 +314,13 @@ def sweep_frames(points, params, max_frames=4000):
             picked.append(pts[-1])
         pts = picked
     frames = []
+    if (params or {}).get("model") == u"tractor_trailer":
+        trailers = trailer_poses(pts, params)
+        for pose, trailer in zip(pts, trailers):
+            frames.extend(_truck_boxes(
+                (float(pose[0]), float(pose[1]), float(pose[2])),
+                params, trailer))
+        return frames
     for pose in pts:
         boxes = C._vehicle_boxes((float(pose[0]), float(pose[1]),
                                   float(pose[2])), params)
