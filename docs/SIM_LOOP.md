@@ -237,3 +237,19 @@ _scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
 - 背景：原版 `bay_manoeuvres._pose_towards` 在源车道短于 lead（20 m）时 fallback 会
   沿直线外推 min(lead, len/2)，在 14.9 m 的 AC26 上把 enter_1 起点推到了线外 7.47 m
   的 FE 里（code 1）。吸附后起点落在 AC26 端点、沿 AC26 航向，到约束层净距 10.8 m。
+
+### 失败案例记录（push_failures）
+
+- 库：`<工程目录>/mawan_out/mawan_push_learning.sqlite`，表 `push_failures`
+  （batch_id/job_id/group_key/kind/src/dst/bay/action/start_pose/goal_pose/
+  plugin_code/plugin_len_m/plugin_ratio/sim_status/sim_elapsed_s/sim_lat_max/
+  reason_tag/reason_text/evidence/...）。人工驳回的批次按 task 逐条写入，
+  reason_tag 如 `goal_wrong`（终点位置/朝向不对）、`batch_rejected`。
+- 2026-12-22 批次 `wanhai_bay_snap_20261222`（原版 4 组 16 条）整批记失败：
+  `exit_last` 的终点朝向与目标 virtual=1 LC 的切向**恰好相反 180°**——原版
+  `derive_with_links` 里 `_pose_away` 给出"远离路口"的航向（= LC 切向），随后
+  `face_towards(pose, 贝位点)` 又把它翻向贝位/路口；于是规划要么成环被拒(code 7)，
+  要么绕一整圈才到终点。`snap_to_lane` 按"原位姿行驶方向"对齐切向，保留了这个错朝向。
+- 修正方向（未改原版前在候选/导出层）：`exit_last` 终点朝向应取目标 LC 从路口
+  驶离的方向（即 `_pose_away` 的航向），不再用 `face_towards(bay)` 翻向；终点位置
+  沿该 LC 夹在 [路口, 车道端点] 之内（短于 lead 时取端点，不外推）。
