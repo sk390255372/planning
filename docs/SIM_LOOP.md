@@ -253,3 +253,23 @@ _scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
 - 修正方向（未改原版前在候选/导出层）：`exit_last` 终点朝向应取目标 LC 从路口
   驶离的方向（即 `_pose_away` 的航向），不再用 `face_towards(bay)` 翻向；终点位置
   沿该 LC 夹在 [路口, 车道端点] 之内（短于 lead 时取端点，不外推）。
+
+### 先推点、进位姿预检、人工确认后再规划/仿真
+
+```bat
+:: 1) 只推点：写入 Forward Planner 组队列（wanhai.qgz 的 ledger），并预跑位姿预检
+_scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
+    --qgz wanhai.qgz --planner bay --limit 4 ^
+    --out mawan_out\sim_loop_wanhai_bay_v3 --queue-only ^
+    --data-dir C:/Users/39025/AppData/Roaming/QGIS/QGIS3/profiles/default/port_planner
+:: 2) 人在 QGIS 点「Forward Planner → 位姿预检」确认可行
+:: 3) 确认后再跑 export（去掉 --queue-only）→ 规划 → bundle → 仿真 → import
+```
+
+- `--queue-only` 必须给 `--data-dir` 指到 QGIS GUI 用的 profile 数据目录（headless
+  下 `qgisSettingsDirPath()` 是 `.../python/profiles/default`，不是 QGIS 的），否则
+  写进了另一个 ledger，QGIS 里看不到。原 ledger 先备份 `.bak_<时间>`。
+- 队列里每行带 `bay = candidate_id`（如 `BAY:A0103>AC24#exit_last:LS003|goal_fwd+10`），
+  `out\queued_candidates.json` 有 组号→候选 的映射。
+- `exit_last` 终点朝向已修正：吸附到目标 LC 后取**驶离路口**方向（沿 LC 切向），不再
+  被 `face_towards(贝位)` 翻向路口（之前 180° 反向导致绕环/ code 7）。

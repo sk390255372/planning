@@ -113,6 +113,13 @@ def main(argv=None):
     ap.add_argument("--sim-map", default=u"",
                     help=u"仿真机 map/<project>/ 的 JSON 目录（算地图指纹用；"
                          u"应与仿真实际加载的地图同一份）")
+    ap.add_argument("--data-dir", default=u"",
+                    help=u"QGIS 插件数据目录（含 ledgers/，默认 profile 的 "
+                         u"port_planner）。--queue-only 时要指到 QGIS GUI 用的那个，"
+                         u"例如 <AppData>/QGIS/QGIS3/profiles/default/port_planner")
+    ap.add_argument("--queue-only", action="store_true",
+                    help=u"只推点：把候选推点写入 Forward Planner 组队列（工程 ledger，"
+                         u"原队列先备份），不规划不写 bundle；等人工看「位姿预检」确认")
     ap.add_argument("--planner", default=u"",
                     help=u"推点来源：mw（入栏规划器 MW 版，妈湾）/ bay（入栏规划器"
                          u"原版：LC+BP+连接表推导 enter_1/enter_2/exit_last，"
@@ -141,8 +148,15 @@ def main(argv=None):
     out_dir = args.out or os.path.join(workspace, u"mawan_out", u"sim_loop")
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
-    # keep the plugin's settings mirror out of the operator's profile
-    os.environ["PORT_PLANNER_DATA_DIR"] = os.path.join(out_dir, u"_store")
+    # keep the plugin's settings mirror out of the operator's profile -- unless
+    # we are writing the project's Forward Planner queue (--queue-only), which
+    # must land in the SAME ledger the QGIS plugin reads.
+    if args.queue_only and args.data_dir:
+        if not os.path.isdir(args.data_dir):
+            raise SystemExit(u"--data-dir 不存在：%s" % args.data_dir)
+        os.environ["PORT_PLANNER_DATA_DIR"] = args.data_dir
+    elif not args.queue_only:
+        os.environ["PORT_PLANNER_DATA_DIR"] = os.path.join(out_dir, u"_store")
 
     _ensure_qgis()
     from port_planner.core import mawan as C
@@ -318,6 +332,88 @@ def main(argv=None):
               % (len(candidates), actions or u"无", len(skipped_actions)))
         for key, action, why in skipped_actions[:10]:
             print(u"  跳过 %s %s：%s" % (key, action, why))
+
+    if args.queue_only:
+        # Push the candidates into the project's Forward Planner group queue so
+        # the operator can look at 「位姿预检」 first; planning/sim only runs
+        # after a human confirms the poses are feasible.
+        import shutil
+        from port_planner.services import pose_preview as PREVIEW
+        from port_planner.services import store as STORE
+        project_path = STORE.project_path()
+        ledger = STORE.ledger(cfg)
+        print(u"工程路径：%s；组队列：%s" % (project_path, ledger.path))
+        if os.path.isfile(ledger.path):
+            backup = ledger.path + u".bak_" + time.strftime(u"%Y%m%d_%H%M%S")
+            shutil.copy2(ledger.path, backup)
+            print(u"已备份原组队列：%s" % backup)
+        rows = []
+        mapping = []
+        for index, cand in enumerate(candidates):
+            action = cand.get(u"action") or {}
+            label = action.get(u"kind") or u"base"
+            if u"delta_m" in action:
+                label = u"%s%+g" % (label, float(action[u"delta_m"]))
+            row = {
+                u"group_no": index + 1,
+                u"start": [float(v) for v in cand[u"start"]],
+                u"end": [float(v) for v in cand[u"end"]],
+                u"trailer_phi": None,
+                u"written": False,
+                u"ever_written": False,
+                u"bay": u"%s" % (cand.get(u"candidate_id")
+                                 or cand.get(u"group_key") or u""),
+                u"kind": u"%s" % (cand.get(u"kind") or u""),
+                u"action": label,
+            }
+            if planner == u"bay":
+                row[u"src"] = cand.get(u"turn_from") or cand.get(u"laneID")
+                row[u"dst"] = cand.get(u"turn_to") or cand.get(u"laneID")
+                row[u"bay_name"] = cand.get(u"bay") or u""
+            else:
+                row[u"src"] = cand.get(u"src")
+                row[u"dst"] = cand.get(u"dst")
+            rows.append(row)
+            mapping.append({
+                u"group_no": index + 1,
+                u"job_id": cand.get(u"candidate_id"),
+                u"group_key": cand.get(u"group_key"),
+                u"kind": cand.get(u"kind"),
+                u"action": label,
+                u"start_pose": row[u"start"],
+                u"goal_pose": row[u"end"],
+                u"snap": cand.get(u"snap"),
+            })
+        ledger.save(rows)
+        print(u"已写入 Forward Planner 组队列：%d 组" % len(rows))
+        for item in mapping:
+            print(u"  组 %-2d  %s" % (item[u"group_no"], item[u"job_id"]))
+        PS.write_json(os.path.join(out_dir, u"queued_candidates.json"), {
+            u"created_at": time.strftime(u"%Y-%m-%d %H:%M:%S"),
+            u"ledger": ledger.path,
+            u"project": project_path,
+            u"candidates": mapping,
+        })
+        # same pose-preview functions the QGIS button uses (headless pre-run)
+        try:
+            rep, layer = PREVIEW.check(cfg)
+            boxes = collides = 0
+            if layer is not None:
+                for feature in layer.getFeatures():
+                    boxes += 1
+                    if int(feature[u"COLLIDES"]) == 1:
+                        collides += 1
+            print(u"位姿预检（预跑）：%d 个车体框，%d 个撞障碍%s"
+                  % (boxes, collides,
+                     u"（全部放得下）" if collides == 0 else u"——见红框"))
+            for level, message in rep.items:
+                if u"%s" % level in (u"warn", u"error", u"WARN", u"ERROR"):
+                    print(u"  [%s] %s" % (level, message))
+        except Exception as exc:                     # noqa: BLE001
+            print(u"位姿预检预跑失败：%s" % (exc,))
+        print(u"下一步：在 QGIS 打开 %s →「Forward Planner → 位姿预检」确认；"
+              u"可行后再跑规划/仿真。" % (os.path.basename(args.qgz) or u"工程"))
+        return 0
 
     # -- plan every candidate with the production planning path -------------
     core = BRIDGE.Core()

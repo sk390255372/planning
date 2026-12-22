@@ -211,6 +211,26 @@ def snap_to_lane(pose, lane_points):
     return [px, py, h], d
 
 
+def _closest_on_polyline(pts, point):
+    """Closest point (x, y) on a polyline to ``point``."""
+    best = None
+    for i in range(len(pts) - 1):
+        ax, ay = float(pts[i][0]), float(pts[i][1])
+        bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        if l2 <= 1e-12:
+            continue
+        t = max(0.0, min(1.0, ((point[0] - ax) * vx + (point[1] - ay) * vy) / l2))
+        px, py = ax + t * vx, ay + t * vy
+        d = math.hypot(point[0] - px, point[1] - py)
+        if best is None or d < best[0]:
+            best = (d, px, py)
+    if best is None:
+        return float(pts[0][0]), float(pts[0][1])
+    return best[1], best[2]
+
+
 def snap_group(group, lanes_by_id):
     """The group with start and end snapped to their own lanes.
 
@@ -239,6 +259,25 @@ def snap_group(group, lanes_by_id):
                                    lane.get("points") or lane.get("coords") or [])
         out[end] = pose
         info[end + "_m"] = moved
+    # exit_last END heading: the derived pose was flipped towards the bay by
+    # derive_with_links' face_towards(pose, bay) -- i.e. the end pose on the
+    # outgoing LC pointed back at the junction, 180 deg opposite the lane's
+    # travel direction (the planner then had to loop to arrive that way).
+    # The travel direction after leaving the bay is ALONG the outgoing lane,
+    # AWAY from the junction = the lane tangent, which is the flipped heading.
+    if group.get("kind") == u"exit_last":
+        lane = lanes_by_id.get(end_lane)
+        pts = ((lane or {}).get("points") or (lane or {}).get("coords") or ())
+        if len(pts) >= 2 and out.get("start") and out.get("end"):
+            jx, jy = _closest_on_polyline(pts, (out["start"][0], out["start"][1]))
+            dx = out["end"][0] - jx
+            dy = out["end"][1] - jy
+            if math.hypot(dx, dy) > 0.05:
+                away = math.atan2(dy, dx)
+                if math.cos(out["end"][2] - away) < 0.0:
+                    out["end"][2] = ((out["end"][2] + math.pi + math.pi)
+                                     % (2.0 * math.pi)) - math.pi
+                    info["end_heading_fixed"] = True
     out["snap"] = info
     return out, info
 

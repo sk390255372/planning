@@ -136,3 +136,17 @@ def test_snap_uses_the_pose_own_lane_not_the_nearest_other_lane():
     cands, _skipped = BC.variants(group, lanes, _bays())
     assert abs(cands[0]["start"][1]) < 1e-6, cands[0]
     assert cands[0]["snap"]["start_lane"] == u"A"
+
+
+def test_exit_end_heading_points_away_from_the_junction():
+    """exit_last ends on the outgoing lane heading AWAY from the junction (the
+    derived pose pointed back at the bay, 180 deg opposite the lane)."""
+    lanes = _lanes()
+    # derived exit end faces back towards the bay (west) on lane C (which runs
+    # east from the junction at x=60)
+    group = _exit(end=(65.0, 0.0, math.pi))
+    cands, _skipped = BC.variants(group, lanes, _bays())
+    base = cands[0]
+    assert abs(base["end"][0] - 65.0) < 1e-6, base
+    assert abs(abs(base["end"][2])) < 1e-6, base     # +x = away from junction
+    assert base["snap"].get("end_heading_fixed") is True
