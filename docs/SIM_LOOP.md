@@ -167,3 +167,58 @@ sim_head_max_deg, sim_head_mean_deg, min_clearance_m, human_verdict, note`
 - 未改 Forward Planner 主输出、未改推点图层/组队列结构；`__pycache__` 不入库。
 - 若仿真机上的 `map/mawan` 与 `mawan_out/sim_map/mawan` 指纹不一致，导入时会提示地图
   版本不同（bundle 与 `sim_results.json` 都带指纹）。
+
+
+## 6. 万海（wanhai.qgz / 原版入栏规划器）
+
+万海走的是**入栏规划器原版**（`services/bay.py` + `services/bay_manoeuvres.py`），
+不是 MW 版（MW 版是妈湾的；`core.mawan` 那套只用于 `--map-dir mawan`）。两版都
+没有被修改，原版逻辑只是被 `tools/sim_loop` 调用：
+
+```bat
+cd /d d:\地图插件开发
+_scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
+    --qgz wanhai.qgz --planner bay --limit 4 ^
+    --sim-map mawan_out\sim_map\wanhai --out mawan_out\sim_loop_wanhai_bay
+```
+
+- `--qgz wanhai.qgz`：直接打开工程，读工程里的 LC/BP/FE 图层和插件设置
+  （车型 `truck`、FE=`constraint.gpkg|layername=constraint`、`bay_group_limit` 等）；
+  等价于在 QGIS 里点「入栏规划器 → 生成入栏组」之后的组。
+- `--planner bay`：调用原版推导 `bay_manoeuvres.derive_with_links`
+  （LC 车道中心线 + BP 贝位 + 连接表；无 lane_links.json 时按几何自动补全连接，
+  与原版按钮一致）。派生 `enter_1 / enter_2 / exit_last` 三类型，
+  **lane 行不带 width，和原版一致**（原版 `lane_fits` 拿到 None 不过滤，不要额外加）。
+- 候选动作由 `services/bay_candidates.py` 生成（同样只用原版几何函数）：
+  `base / start_back+2 / start_back+4 / goal_fwd+10 / next_bay`
+  （`next_bay` 只对 enter_* 生效；`start_back/goal_fwd` 沿本组所在车道移动，越界就跳过）。
+- 任务键是 `BAY:<lane>#<kind>:<bay>|<action>`（不是 `MW:`）。
+- 4 组 × 候选数≈17 个任务；truck 的 Forward Planner 搜索比平板车慢得多
+  （单候选几十秒到几分钟），建议先用 `--limit 4`（原版默认 `bay_group_limit=4`）。
+- 回灌：`import_sim_results.py` 默认用 bundle 里的 `map.fe`（万海工程是约束层
+  `constraint.gpkg`，即规划器实际用的障碍；想对原始 FE 出净距就加
+  `--fe output/FE.shp`）。
+
+### 仿真端：WSL WH 3D 牵引车仿真
+
+- 位置：WSL Ubuntu-20.04 `/root/workspace/wh`（`truck_plant_3d.py` + WH planning/control
+  堆栈），启动脚本 `bash /root/workspace/wh/run_sim_wsl.sh`。
+- 地图：规划读 `/root/workspace/wh/components/pnc/config/map_files/map/LC.json`
+  （万海 schema，含 lLaneID 等关系字段）。原先的 963 条是旧版，已用
+  `output/LC.shp` 重新生成 1030 条换入（旧文件备份 `LC.json.bak_20261222`；
+  新文件同时留在 `mawan_out/sim_map/wanhai/LC.json`）。
+- 复位：`truck_plant_3d.py` 已加 `/sim/reset_pose` 订阅（PoseStamped：position.x/y +
+  四元数 z/w 航向），收到后清零 u/v/r/rt、铰接角 gamma、轮角与指令历史；备份
+  `truck_plant_3d.py.bak_pushtest`。
+- 话题名：该仿真用 `/planning/planning_status`、`/planning/trajectory`（不是
+  `/planning_status`、`/planning_trajectory`）；定位 `/lane_fusion_location` 的
+  frame_id 是 `lane_fusion_location`；`ControlCommand` 没有双轴轮角字段，
+  只有 `steering`(rad)。`sim_run_bundle.py` 已兼容两种写法/字段。
+- 运行（仿真起来后）：
+  ```bash
+  source /opt/ros/foxy/setup.bash && source /root/workspace/wh/install_x86/setup.bash
+  export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+  python3 -u sim_run_bundle.py --bundle wanhai_bundle.json --out run_wanhai_bay1 \
+      --timeout 130 --continue-on-timeout
+  ```
+  结果目录拷回 `mawan_out/sim_loop_wanhai_bay/run1/` 再跑 `import_sim_results.py`。

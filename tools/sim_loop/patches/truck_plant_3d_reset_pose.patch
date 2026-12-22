@@ -1,0 +1,47 @@
+--- a/truck_plant_3d.py	2026-12-22 11:21:49.769293896 +0800
++++ b/truck_plant_3d.py	2026-12-22 11:21:49.785826463 +0800
+@@ -9,7 +9,7 @@
+ import rclpy
+ from rclpy.node import Node
+ from std_msgs.msg import Header, String
+-from geometry_msgs.msg import Point, Quaternion, Vector3
++from geometry_msgs.msg import Point, Quaternion, Vector3, PoseStamped
+ from visualization_msgs.msg import Marker, MarkerArray
+ from port_msgs.msg import ControlCommand, VehicleChassis, TruckChassis, TruckGear
+ from msf_loc_msgs.msg import LocExpandInfo, IntegralStatus
+@@ -95,6 +95,8 @@
+         self.wc_pub = self.create_publisher(CloudWorkCmd, '/lanelet_command', 10)
+         self.lane_pub = self.create_publisher(String, '/current_lane_id', 10)
+         self.safe_pub = self.create_publisher(SafeGrade, '/safe_node_info', 10)
++        # 推点批量验证: /sim/reset_pose 瞬移到给定位姿(清零速度/轮角/铰接角), 供 sim_run_bundle 在每条候选前复位
++        self.reset_sub = self.create_subscription(PoseStamped, '/sim/reset_pose', self.on_reset_pose, 10)
+         # timers
+         self.create_timer(0.002, self.step)         # 500Hz physics
+         self.create_timer(0.02, self.pub_fast)      # 50Hz loc/chassis
+@@ -115,6 +117,26 @@
+         self.gear = {'drive':int(tg.drive_gear>0),'reverse':int(tg.reverse_gear>0),
+                      'neutral':int(tg.neutral_gear>0),'parking':int(tg.parking_gear>0)}
+ 
++    def on_reset_pose(self, msg):
++        x = float(msg.pose.position.x)
++        y = float(msg.pose.position.y)
++        q = msg.pose.orientation
++        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
++        self.psi = yaw
++        self.X = x + self.b * math.cos(yaw)
++        self.Y = y + self.b * math.sin(yaw)
++        self.x_rear = x; self.y_rear = y
++        self.u = 0.0; self.v = 0.0; self.r = 0.0; self.rt = 0.0; self.gamma = 0.0
++        self.steer = 0.0
++        self.steer_cmd_hist.clear()
++        self.last_delayed_steer = 0.0
++        self.last_cmd = None
++        self.throttle = 0.0; self.brake = 0.0
++        self.a_lag = 0.0
++        self.gear = {'drive': 0, 'reverse': 0, 'neutral': 1, 'parking': 0}
++        self.last_phys_time = None
++        self.get_logger().info('reset_pose -> rear=(%.3f, %.3f, %.3f)' % (x, y, yaw))
++
+     def update_steer(self, dt, now):
+         delay = 0.15
+         max_rate = math.radians(25.0)

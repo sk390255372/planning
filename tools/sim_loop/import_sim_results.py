@@ -68,7 +68,9 @@ def _candidate_label(action):
 def _fe_geometries(fe_path):
     """[(bbox, QgsGeometry)] of the FE polygons, or [] when unavailable."""
     from qgis.core import QgsVectorLayer
-    if not fe_path or not os.path.isfile(fe_path):
+    # the configured FE is a QGIS layer source: "file.gpkg|layername=xxx" or
+    # "file.shx|layername=xxx" -- the |suffix is not part of the file path
+    if not fe_path or not os.path.isfile(fe_path.split(u"|")[0]):
         return []
     layer = QgsVectorLayer(fe_path, u"FE", u"ogr")
     if not layer.isValid():
@@ -151,8 +153,9 @@ def main(argv=None):
     sim_by_id = dict((e.get(u"job_id"), e)
                      for e in sim_results.get(u"jobs") or ())
 
-    fe_path = args.fe or os.path.join(
-        (bundle.get(u"map") or {}).get(u"source_dir") or u"", u"FE.shp")
+    fe_path = (args.fe or (bundle.get(u"map") or {}).get(u"fe")
+               or os.path.join((bundle.get(u"map") or {}).get(u"source_dir") or u"",
+                               u"FE.shp"))
     fe_geoms = _fe_geometries(fe_path)
     fe_index = _GridIndex(fe_geoms) if fe_geoms else None
     print(u"FE：%d 个多边形（%s）" % (len(fe_geoms), fe_path))

@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--sim-map", default="",
                     help="仿真实际的 map/<project>/ 目录；可选，用于记录地图"
                          "指纹（默认尝试 /home/llz/workspace/simulate/map/mawan）")
+    ap.add_argument("--reset-topic", default="/sim/reset_pose",
+                    help="复位位姿话题（PoseStamped，x/y + 四元数 z/w 航向）")
     ap.add_argument("--no-reset", action="store_true",
                     help="do NOT teleport (only valid when the vehicle is "
                          "already at the job's start pose; for debugging)")
@@ -151,7 +153,7 @@ def main():
             self.adc_pub = self.create_publisher(
                 CloudADCCmd, "/cloud_adc_cmd", 1)
             self.reset_pub = self.create_publisher(
-                PoseStamped, "/sim/reset_pose", 5)
+                PoseStamped, args.reset_topic, 5)
             self.loc = {}
             self.plan = {"d2t": 0.0, "task_status": -1, "lat_error": 0.0}
             self.resp = {}            # path_id -> last response wall time
@@ -163,12 +165,23 @@ def main():
                                      self.cb_loc, 20)
             self.create_subscription(CloudTaskResponse, "/cloud_task_response",
                                      self.cb_resp, 10)
-            self.create_subscription(PlanningStatus, "/planning_status",
-                                     self.cb_plan, 10)
+            # topic names differ between builds ("/planning/planning_status"
+            # in the truck sim, "/planning_status" in the Gazebo IGV sim):
+            # listen to both spellings, whichever exists wins.
+            for topic in ("/planning/planning_status", "/planning_status"):
+                try:
+                    self.create_subscription(PlanningStatus, topic,
+                                             self.cb_plan, 10)
+                except Exception:
+                    pass
             self.create_subscription(ControlCommand, "/control_command",
                                      self.cb_cmd, 20)
-            self.create_subscription(PlanningTrajectory,
-                                     "/planning_trajectory", self.cb_traj, 20)
+            for topic in ("/planning/trajectory", "/planning_trajectory"):
+                try:
+                    self.create_subscription(PlanningTrajectory, topic,
+                                             self.cb_traj, 20)
+                except Exception:
+                    pass
 
         # -- recording (same CSV columns as skill_tools/record_loop.py) ----
         def _w(self, line):
@@ -179,13 +192,21 @@ def main():
         def cb_cmd(self, m):
             if self.csv is not None and m.header.frame_id != "control":
                 return
+            # ControlCommand differs between builds: the IGV one carries
+            # double_axis_front/rear_steer, the truck one only steering (rad).
+            front = getattr(m, "double_axis_front_steer", None)
+            if front is None:
+                front = math.degrees(float(getattr(m, "steering", 0.0)))
+            rear = getattr(m, "double_axis_rear_steer", 0.0)
             self._w("%.6f,cmd,%.6f,%.6f,%.6f,%.6f,%.6f" % (
-                time.time(), m.double_axis_front_steer,
-                m.double_axis_rear_steer, m.steering, m.speed, m.throttle))
+                time.time(), float(front), float(rear),
+                float(getattr(m, "steering", 0.0)), float(m.speed),
+                float(m.throttle)))
 
         def cb_loc(self, m):
-            if not any(f in m.header.frame_id
-                       for f in ("test_nodes", "hx_map", "map")):
+            if not any(f in (m.header.frame_id or "")
+                       for f in ("test_nodes", "hx_map", "map",
+                                 "lane_fusion_location")):
                 return
             x, y, yaw = float(m.position.x), float(m.position.y), float(m.yaw)
             lat, head = self._tracking_error(x, y, yaw)
@@ -211,7 +232,12 @@ def main():
                 return float("nan"), float("nan")
             lat = -(x - best.x) * math.sin(best.theta) + \
                   (y - best.y) * math.cos(best.theta)
-            expected = tr.refer_path_theta if tr.heading_priority else best.theta
+            heading_priority = bool(getattr(tr, "heading_priority", False))
+            refer = getattr(tr, "refer_path_theta", None)
+            if heading_priority and refer is not None:
+                expected = float(refer)
+            else:
+                expected = float(best.theta)
             if tr.reverse:
                 expected += math.pi
             head = yaw - expected

@@ -104,15 +104,22 @@ def _load_project(map_dir, out_dir):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--map-dir", required=True,
-                    help=u"含 LC.shp / BP.shp / FE.shp 的目录（插件当前地图）")
+    ap.add_argument("--qgz", default=u"",
+                    help=u"直接打开 QGIS 工程（如 wanhai.qgz）：使用工程里的图层、"
+                         u"插件设置（车型/FE/规则模式/引导等）—— 与在 QGIS 里点按钮一致")
+    ap.add_argument("--map-dir", default=u"",
+                    help=u"含 LC.shp / BP.shp / FE.shp 的目录（未给 --qgz 时使用）")
     ap.add_argument("--map-name", default=u"mawan")
     ap.add_argument("--sim-map", default=u"",
                     help=u"仿真机 map/<project>/ 的 JSON 目录（算地图指纹用；"
                          u"应与仿真实际加载的地图同一份）")
+    ap.add_argument("--planner", default=u"",
+                    help=u"推点来源：mw（入栏规划器 MW 版，妈湾）/ bay（入栏规划器"
+                         u"原版：LC+BP+连接表推导 enter_1/enter_2/exit_last，"
+                         u"万海）。空=给了 --qgz 用 bay，否则 mw")
     ap.add_argument("--profile", default=u"flatbed",
                     help=u"vehicle_profile：flatbed / truck / truck_adani / "
-                         u"reach_stacker")
+                         u"reach_stacker（给了 --qgz 时用工程里的设置）")
     ap.add_argument("--limit", type=int, default=20,
                     help=u"基线推点取前 N 组（队列顺序；0=全部）")
     ap.add_argument("--kind", default=u"",
@@ -146,8 +153,23 @@ def main(argv=None):
     from port_planner.services import push_candidates as PC
     from port_planner.services import push_sim as PS
 
-    cfg = _load_project(args.map_dir, out_dir)
-    cfg.set(u"vehicle_profile", args.profile)
+    if args.qgz:
+        if not os.path.isfile(args.qgz):
+            raise SystemExit(u"工程文件不存在：%s" % args.qgz)
+        from qgis.core import QgsProject
+        from port_planner.services import store as STORE
+        project = QgsProject.instance()
+        if not project.read(os.path.abspath(args.qgz)):
+            raise SystemExit(u"打不开工程：%s" % args.qgz)
+        cfg = STORE.config()
+        print(u"工程：%s（图层 %d 个；车型 %s）"
+              % (os.path.abspath(args.qgz), len(project.mapLayers()),
+                 cfg.get(u"vehicle_profile")))
+    else:
+        if not args.map_dir:
+            raise SystemExit(u"需要 --qgz 或 --map-dir 之一")
+        cfg = _load_project(args.map_dir, out_dir)
+        cfg.set(u"vehicle_profile", args.profile)
     if args.max_expanded and args.max_expanded > 0:
         cfg.set(u"max_expanded", int(args.max_expanded))
 
@@ -161,29 +183,141 @@ def main(argv=None):
     lanes = dict((lane[u"laneID"], lane) for lane in model.get(u"lanes") or ())
     print(u"profile=%s (%s)" % (VEHICLE.profile_of(cfg), params.get(u"label", u"")))
 
-    # -- baseline push points: the same call the 生成推点 button makes --------
-    groups, queued, stats = C.generate_groups(
-        model, params, rings, limit=args.limit,
-        goal_bay_retry=C.GOAL_BAY_RETRY, retract_step=C.RETRACT_STEP_M,
-        predecessor_max=C.PREDECESSOR_MAX, goal_shift_max=C.GOAL_SHIFT_MAX_M,
-        goal_lead_m=C.GOAL_LEAD_M, queue_band_m=C.QUEUE_BAND_M)
-    print(u"基线推点：生成 %d 组，本批 %d 组" % (stats[u"derived"],
-                                            len(queued)))
-    if args.kind:
-        kinds = set(k.strip() for k in args.kind.split(u",") if k.strip())
-        groups = [g for g in groups if g.get(u"kind") in kinds]
-        queued = (groups[:args.limit] if args.limit > 0 else list(groups))
-        print(u"按类型过滤 %s：剩 %d 组，本批 %d 组"
-              % (u",".join(sorted(kinds)), len(groups), len(queued)))
+    planner = (args.planner or (u"bay" if args.qgz else u"mw")).strip().lower()
+    if planner not in (u"bay", u"mw"):
+        raise SystemExit(u"未知 --planner：%s" % planner)
+    print(u"推点来源：%s" % (u"入栏规划器原版 (bay)" if planner == u"bay"
+                          else u"入栏规划器 MW 版 (mw)"))
 
-    # -- action grid --------------------------------------------------------
-    actions = _parse_actions(args.actions)
-    candidates, skipped_actions = PC.variants_for(queued, model, params,
-                                                  rings, actions)
-    print(u"候选动作：%d 个（动作网格 %s；未能生成的动作 %d 个）"
-          % (len(candidates), actions or u"无", len(skipped_actions)))
-    for key, action, why in skipped_actions[:10]:
-        print(u"  跳过 %s %s：%s" % (key, action, why))
+    if planner == u"bay":
+        from port_planner.services import bay as BAY
+        from port_planner.services import bay_candidates as BC
+        from port_planner.services import bay_manoeuvres as MANOEUVRES
+        lanes_layer, bays_layer = BAY.find_lane_id_layers()
+        if lanes_layer is None or bays_layer is None:
+            raise SystemExit(u"工程里找不到万海 schema 的 LC（laneID/laneNo/dierect）"
+                             u"与 BP（laneID/heading/length）图层")
+        bay_lanes = []
+        lane_widths = {}
+        idx_lid = lanes_layer.fields().lookupField(u"laneID")
+        idx_name = lanes_layer.fields().lookupField(u"name")
+        idx_w = lanes_layer.fields().lookupField(u"width")
+        for feature in lanes_layer.getFeatures():
+            points = BAY._geometry_points(feature.geometry())
+            if len(points) < 2:
+                continue
+            lane_id = u"%s" % (feature[idx_lid] if idx_lid >= 0 else u"",)
+            # NOTE: the original planner's lane rows are {laneID, name, points}
+            # only -- derive_with_links then reads width=None and does NOT
+            # filter by lane width.  Keeping the row identical is what makes
+            # this export the same derivation the 原版 button runs.
+            bay_lanes.append({
+                "laneID": lane_id,
+                "name": u"%s" % (feature[idx_name] if idx_name >= 0 else u"",),
+                "points": points})
+            if idx_w >= 0:
+                try:
+                    lane_widths[lane_id] = float(feature[idx_w])
+                except (TypeError, ValueError):
+                    pass
+        bay_bays = []
+        idx_lane = bays_layer.fields().lookupField(u"laneID")
+        idx_bname = bays_layer.fields().lookupField(u"name")
+        idx_head = bays_layer.fields().lookupField(u"heading")
+        for feature in bays_layer.getFeatures():
+            point = BAY._geometry_point(feature.geometry())
+            if point is None:
+                continue
+            bay_bays.append({
+                "name": u"%s" % (feature[idx_bname] if idx_bname >= 0 else u"",),
+                "laneID": u"%s" % (feature[idx_lane] if idx_lane >= 0 else u"",),
+                "heading": float(feature[idx_head] or 0.0) if idx_head >= 0 else 0.0,
+                "x": point[0], "y": point[1]})
+        link_src, link_why = BAY._link_source(cfg)
+        links = MANOEUVRES.read_links(link_src)
+        if not links:
+            links = MANOEUVRES.geometric_links(bay_lanes)
+            print(u"连接表：%s；按车道几何自动补全 %d 条" % (link_why, len(links)))
+        else:
+            print(u"连接表：%s（%d 条车道）" % (link_why, len(links)))
+        rings_plan, _fe_layer, _problem = PLAN.obstacles(cfg)
+        if _problem:
+            raise SystemExit(u"FE 不可用：%s" % _problem)
+        derived = MANOEUVRES.derive_with_links(
+            bay_lanes, bay_bays, links, lead_m=None, vehicle=params,
+            rings=rings_plan)
+        skipped_derived = getattr(MANOEUVRES.derive_with_links, u"skipped", None) or []
+        print(u"LC %d 条、BP %d 个：派生 %d 组（几何上跳过 %d 组）"
+              % (len(bay_lanes), len(bay_bays), len(derived),
+                 len(skipped_derived)))
+        groups = derived
+        if args.kind:
+            kinds = set(k.strip() for k in args.kind.split(u",") if k.strip())
+            groups = [g for g in groups if g.get(u"kind") in kinds]
+            print(u"按类型过滤 %s：剩 %d 组"
+                  % (u",".join(sorted(kinds)), len(groups)))
+        queued = (groups[:args.limit] if args.limit > 0 else list(groups))
+        print(u"本批 %d 组" % len(queued))
+        actions = _parse_actions(args.actions)
+        candidates, skipped_actions = BC.variants_for(queued, bay_lanes,
+                                                      bay_bays, actions)
+        print(u"候选动作：%d 个（动作网格 %s；未能生成的动作 %d 个）"
+              % (len(candidates), actions or u"无", len(skipped_actions)))
+        for key, action, why in skipped_actions[:10]:
+            print(u"  跳过 %s %s：%s" % (key, action, why))
+        lanes = dict((lane[u"laneID"], {
+            u"laneID": lane[u"laneID"], u"pts": lane[u"points"],
+            u"width": lane_widths.get(lane[u"laneID"])}) for lane in bay_lanes)
+
+    # -- baseline push points: the same decision the 生成推点 button makes ----
+    if planner == u"mw":
+        from port_planner.services import mawan_virtual as MV
+        group_args = dict(
+            limit=args.limit,
+            goal_bay_retry=C.GOAL_BAY_RETRY, retract_step=C.RETRACT_STEP_M,
+            predecessor_max=C.PREDECESSOR_MAX,
+            goal_shift_max=C.GOAL_SHIFT_MAX_M, goal_lead_m=C.GOAL_LEAD_M,
+            queue_band_m=C.QUEUE_BAND_M)
+        rule_mode = (u"%s" % (cfg.get(u"mawan_rule_mode") or u"rules",)).strip().lower()
+        rules = MV.load_rules(cfg) if rule_mode != u"legacy" else []
+        items = []
+        if rule_mode != u"legacy" and rules:
+            items, rule_stats = MAWAN._rule_items(
+                model, rules, params,
+                min_target_m=float(cfg.get(u"mawan_rule_min_target_m") or 5.0),
+                tight_turn_deg=float(cfg.get(u"mawan_rule_tight_turn_deg") or 60.0),
+                goal_lead_m=float(cfg.get(u"mawan_rule_goal_lead_m") or 25.0),
+                min_move_m=float(cfg.get(u"mawan_rule_min_move_m") or 25.0))
+            print(u"规则模式 %s：规则 %d 条，命中 %d 对（缺失车道 %s）"
+                  % (rule_mode, len(rules), rule_stats.get(u"items", 0),
+                     rule_stats.get(u"missing_lanes", 0)))
+        if rule_mode == u"rules" and items:
+            groups, queued, stats = C.groups_from_items(
+                model, items, params, rings, **group_args)
+            MAWAN._tag_groups(groups, items)
+            print(u"基线推点（rules）：生成 %d 组，本批 %d 组"
+                  % (len(groups), len(queued)))
+        else:
+            groups, queued, stats = C.generate_groups(
+                model, params, rings, **group_args)
+            print(u"基线推点（legacy%s）：生成 %d 组，本批 %d 组"
+                  % (u"，rules 无可用规则回退" if rule_mode != u"legacy" else u"",
+                     stats[u"derived"], len(queued)))
+        if args.kind:
+            kinds = set(k.strip() for k in args.kind.split(u",") if k.strip())
+            groups = [g for g in groups if g.get(u"kind") in kinds]
+            queued = (groups[:args.limit] if args.limit > 0 else list(groups))
+            print(u"按类型过滤 %s：剩 %d 组，本批 %d 组"
+                  % (u",".join(sorted(kinds)), len(groups), len(queued)))
+
+        # -- action grid --------------------------------------------------------
+        actions = _parse_actions(args.actions)
+        candidates, skipped_actions = PC.variants_for(queued, model, params,
+                                                      rings, actions)
+        print(u"候选动作：%d 个（动作网格 %s；未能生成的动作 %d 个）"
+              % (len(candidates), actions or u"无", len(skipped_actions)))
+        for key, action, why in skipped_actions[:10]:
+            print(u"  跳过 %s %s：%s" % (key, action, why))
 
     # -- plan every candidate with the production planning path -------------
     core = BRIDGE.Core()
@@ -206,13 +340,28 @@ def main(argv=None):
                    else 99)
         path = record.get(u"path") or []
         action = candidate.get(u"action") or {}
+        if planner == u"bay":
+            bkind = candidate.get(u"kind")
+            blane = candidate.get(u"laneID") or u""
+            if bkind == u"exit_last":
+                jsrc, jdst = blane, (candidate.get(u"turn_to") or blane)
+            else:
+                jsrc = candidate.get(u"turn_from") or blane
+                jdst = blane
+            jkind = bkind
+            jbay = candidate.get(u"bay") or u""
+        else:
+            jsrc = candidate.get(u"src")
+            jdst = candidate.get(u"dst")
+            jkind = candidate.get(u"kind")
+            jbay = candidate.get(u"first_bay") or u""
         job = {
             u"job_id": candidate[u"candidate_id"],
             u"group_key": candidate[u"group_key"],
-            u"src": candidate.get(u"src"),
-            u"dst": candidate.get(u"dst"),
-            u"kind": candidate.get(u"kind"),
-            u"first_bay": candidate.get(u"first_bay") or u"",
+            u"src": jsrc,
+            u"dst": jdst,
+            u"kind": jkind,
+            u"first_bay": jbay,
             u"action": action,
             u"start_pose": [float(v) for v in candidate[u"start"]],
             u"goal_pose": [float(v) for v in candidate[u"end"]],
@@ -234,8 +383,12 @@ def main(argv=None):
             u"cloud_task": None,
         }
         if code == 0 and len(path) >= 2:
-            src_lane = lanes.get(candidate.get(u"src"))
-            dst_lane = lanes.get(candidate.get(u"dst"))
+            if planner == u"bay":
+                src_lane = lanes.get(jsrc)
+                dst_lane = lanes.get(jdst)
+            else:
+                src_lane = lanes.get(candidate.get(u"src"))
+                dst_lane = lanes.get(candidate.get(u"dst"))
             width = PS.DEFAULT_LANE_WIDTH
             try:
                 width = float((src_lane or {}).get(u"width") or width)
@@ -254,7 +407,10 @@ def main(argv=None):
         u"created_at": time.strftime(u"%Y-%m-%d %H:%M:%S"),
         u"map": {
             u"name": args.map_name,
-            u"source_dir": os.path.abspath(args.map_dir),
+            u"source_dir": os.path.abspath(args.map_dir or
+                                           os.path.dirname(os.path.abspath(args.qgz))
+                                           if args.qgz else u""),
+            u"fe": u"%s" % (cfg.get(u"fe") or u""),
             u"sim_map_dir": os.path.abspath(sim_map_dir) if sim_map_dir else u"",
             u"fingerprint": fingerprint,
         },
@@ -269,6 +425,8 @@ def main(argv=None):
             u"safety": params.get(u"safety"),
         },
         u"options": {
+            u"planner": planner,
+            u"qgz": os.path.abspath(args.qgz) if args.qgz else u"",
             u"limit": args.limit,
             u"actions": [list(a) for a in actions],
             u"advised_speed": args.speed,
