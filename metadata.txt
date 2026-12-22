@@ -1,0 +1,21 @@
+[general]
+name=港口集卡路径规划
+qgisMinimumVersion=3.28
+description=港口无人集卡电子围栏入/出栏路径规划：车道线连接器、入栏规划器、MW 版虚拟线规则/推点审计、Forward Planner、Forward Planner Guide。
+version=0.2.0
+author=port_planner
+email=
+about=<p>由 ArcMap 10.8 的四条工具条迁移而来。</p>
+    <p>链路：<b>车道线连接器</b>（采集点 -> 车道线）→ <b>入栏规划器</b>
+    （车道 + 贝位 + 连接表 -> 入栏组）→ <b>Forward Planner</b>（组 -> 路径）。
+    <b>MW 版</b>额外从地图 virtual=1 路线学习车道对接，提供推点审计与
+    legacy/hybrid/rules 三种生成模式。
+    规划核心是 C++ Hybrid A*，以 x64 DLL 形式多线程调用。</p>
+    <p>数据约定见插件目录 docs/CONVENTIONS.md。坐标必须是本地米制，
+    Web Mercator 或经纬度都会被拒绝。</p>
+category=Plugins
+icon=
+experimental=False
+deprecated=False
+changelog=
+hasProcessingProvider=False
