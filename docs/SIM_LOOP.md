@@ -222,3 +222,18 @@ _scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
       --timeout 130 --continue-on-timeout
   ```
   结果目录拷回 `mawan_out/sim_loop_wanhai_bay/run1/` 再跑 `import_sim_results.py`。
+
+### 原版组的选点吸附（万海口径）
+
+- 现场选点规则：起点/终点不是原始 BP 点（BP 精度不够；1071 个 BP 离最近 LC 中位
+  0.053 m、22 个 >0.3 m、最大 33.9 m），而是**吸附到所属 LC 上、航向取该 LC 在该处
+  的行驶方向**（一般落在 virtual=1 的连接线/中心线上）。这样位姿不会落到线外去碰 FE。
+- `services/bay_candidates.snap_group` 在生成候选前对 base 组的 start/end 做这一步：
+  - 所属车道按原版推导：enter_* 起点在 turn_from（否则 bay 车道）、终点在 bay 车道
+    （laneID）；exit_last 起点在 bay 车道、终点在 turn_to（否则 laneID）；
+  - 投影到该车道中心线，**弧长夹在车道端点内**（不外推）；航向取车道切向，方向与
+    原位姿的行驶方向一致；
+  - 吸附移动距离记录在每个候选的 `snap` 字段（`start_m/end_m/start_lane/end_lane`）。
+- 背景：原版 `bay_manoeuvres._pose_towards` 在源车道短于 lead（20 m）时 fallback 会
+  沿直线外推 min(lead, len/2)，在 14.9 m 的 AC26 上把 enter_1 起点推到了线外 7.47 m
+  的 FE 里（code 1）。吸附后起点落在 AC26 端点、沿 AC26 航向，到约束层净距 10.8 m。

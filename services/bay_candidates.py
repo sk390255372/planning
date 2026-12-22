@@ -171,22 +171,101 @@ def _next_bay(group, lanes_by_id, bays, delta=None):
     return out, u""
 
 
+def snap_to_lane(pose, lane_points):
+    """Project a pose onto a lane centre line, keeping its travel sense.
+
+    The operator's rule: a start/end selection point is NEVER the raw BP point
+    (BP precision is a few centimetres to metres off the line) -- it is snapped
+    to the LC it belongs to, and its heading is that LC's heading.  The snapped
+    heading is the lane tangent flipped if needed so it agrees with the pose's
+    own heading (the direction of travel for this group).
+
+    Returns ([x, y, heading], distance_moved_m).  The projection is CLAMPED to
+    the lane's ends: a pose beyond the lane end lands on the end point, it is
+    never extrapolated past the lane (the original bay_manoeuvres._pose_towards
+    fallback did that on a lane shorter than the lead and put the pose inside
+    the FE).
+    """
+    pts = [(float(p[0]), float(p[1])) for p in lane_points or ()]
+    if len(pts) < 2:
+        return list(pose), None
+    best = None
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        if l2 <= 1e-12:
+            continue
+        t = max(0.0, min(1.0, ((pose[0] - ax) * vx + (pose[1] - ay) * vy) / l2))
+        px, py = ax + t * vx, ay + t * vy
+        d = math.hypot(pose[0] - px, pose[1] - py)
+        if best is None or d < best[0]:
+            h = math.atan2(vy, vx)
+            if math.cos(h - pose[2]) < 0.0:
+                h = math.atan2(-vy, -vx)
+            best = (d, px, py, h)
+    if best is None:
+        return list(pose), None
+    d, px, py, h = best
+    return [px, py, h], d
+
+
+def snap_group(group, lanes_by_id):
+    """The group with start and end snapped to their own lanes.
+
+    Which lane each end belongs to follows the original derivation:
+      enter_*    start on the incoming lane (turn_from, else the bay lane),
+                 end on the bay lane (laneID)
+      exit_last  start on the bay lane (laneID), end on the outgoing lane
+                 (turn_to, else laneID)
+    Returns (snapped_group, {"start_m": d, "end_m": d, "start_lane": id,
+    "end_lane": id}).
+    """
+    out = copy.deepcopy(group)
+    if group.get("kind") == u"exit_last":
+        start_lane = group.get("laneID")
+        end_lane = group.get("turn_to") or group.get("laneID")
+    else:
+        start_lane = group.get("turn_from") or group.get("laneID")
+        end_lane = group.get("laneID")
+    info = {"start_lane": start_lane, "end_lane": end_lane,
+            "start_m": None, "end_m": None}
+    for end, lane_id in (("start", start_lane), ("end", end_lane)):
+        lane = lanes_by_id.get(lane_id)
+        if lane is None:
+            continue
+        pose, moved = snap_to_lane(out[end],
+                                   lane.get("points") or lane.get("coords") or [])
+        out[end] = pose
+        info[end + "_m"] = moved
+    out["snap"] = info
+    return out, info
+
+
 def variants(group, lanes, bays, actions=DEFAULT_ACTIONS):
-    """(candidates, skipped) for one derived group; candidates[0] is base."""
+    """(candidates, skipped) for one derived group; candidates[0] is base.
+
+    Every candidate's start/end is first SNAPPED onto its own LC
+    (snap_group) -- the base candidate is the snapped group, and the actions
+    move from there.  ``snap`` on each candidate records how far the snap moved
+    each end, so a pose that had to travel far is visible.
+    """
     lanes_by_id = _lanes_by_id(lanes)
     key = group_key(group)
-    base = _copy_group(group, {"kind": u"base"})
+    snapped, snap_info = snap_group(group, lanes_by_id)
+    base = _copy_group(snapped, {"kind": u"base"})
     base["candidate_id"] = candidate_id(key, base)
     base["group_key"] = key
     out = [base]
     skipped = []
     for kind, delta in actions or ():
         if kind == u"start_back":
-            cand, why = _start_back(group, lanes_by_id, delta)
+            cand, why = _start_back(snapped, lanes_by_id, delta)
         elif kind == u"goal_fwd":
-            cand, why = _goal_fwd(group, lanes_by_id, delta)
+            cand, why = _goal_fwd(snapped, lanes_by_id, delta)
         elif kind == u"next_bay":
-            cand, why = _next_bay(group, lanes_by_id, bays)
+            cand, why = _next_bay(snapped, lanes_by_id, bays)
         else:
             cand, why = None, u"unknown_action"
         if cand is None:
@@ -194,6 +273,7 @@ def variants(group, lanes, bays, actions=DEFAULT_ACTIONS):
             continue
         cand["candidate_id"] = candidate_id(key, cand)
         cand["group_key"] = key
+        cand["snap"] = dict(snap_info)
         out.append(cand)
     return out, skipped
 

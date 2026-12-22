@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """bay_candidates: action grid around one 原版入栏规划器 group."""
+import math
+
 from port_planner.services import bay_candidates as BC
 
 
@@ -7,7 +9,7 @@ def _lanes():
     return [
         {"laneID": u"A", "name": u"A", "points": [(0.0, 0.0), (20.0, 0.0)]},
         {"laneID": u"B", "name": u"B", "points": [(20.0, 0.0), (60.0, 0.0)]},
-        {"laneID": u"C", "name": u"C", "points": [(60.0, 0.0), (60.0, 20.0)]},
+        {"laneID": u"C", "name": u"C", "points": [(60.0, 0.0), (80.0, 0.0)]},
     ]
 
 
@@ -22,7 +24,7 @@ def _enter(lane=u"B", bay=u"B1", start=(15.0, 0.0, 0.0), end=(30.0, 0.0, 0.0),
             "start": list(start), "end": list(end), "turn_from": source}
 
 
-def _exit(lane=u"B", bay=u"B3", start=(50.0, 0.0, 0.0), end=(55.0, 0.0, 0.0),
+def _exit(lane=u"B", bay=u"B3", start=(50.0, 0.0, 0.0), end=(65.0, 0.0, 0.0),
           target=u"C"):
     return {"laneID": lane, "kind": u"exit_last", "bay": bay,
             "start": list(start), "end": list(end), "turn_to": target}
@@ -80,7 +82,7 @@ def test_exit_actions_and_next_bay_not_offered():
     back = by_id[u"%s|start_back%+g" % (key, 2.0)]
     assert abs(back["start"][0] - 48.0) < 1e-6, back
     fwd = by_id[u"%s|goal_fwd%+g" % (key, 10.0)]
-    assert abs(fwd["end"][0] - 60.0) < 1e-6, fwd     # clamped to lane C start
+    assert abs(fwd["end"][0] - 75.0) < 1e-6, fwd     # from x=65 to x=75 on lane C
     assert not any(cid.endswith(u"|next_bay") for cid in by_id), by_id
     assert any(a["kind"] == u"next_bay" and why == u"not_enter"
                for a, why in skipped), skipped
@@ -101,3 +103,36 @@ def test_group_keys_unique_per_kind_and_bay():
     b = BC.group_key(_enter(kind=u"enter_2", bay=u"B2"))
     c = BC.group_key(_exit())
     assert len(set([a, b, c])) == 3, (a, b, c)
+
+
+def test_off_lane_pose_is_snapped_onto_its_lane_with_lane_heading():
+    """The operator rule: selection points snap to LC; never extrapolated."""
+    lanes = _lanes()
+    # start 5 m off lane A's centre line; heading agrees with lane A
+    group = _enter(start=(15.0, 5.0, 0.0))
+    cands, _skipped = BC.variants(group, lanes, _bays())
+    base = cands[0]
+    assert abs(base["start"][0] - 15.0) < 1e-6 and abs(base["start"][1]) < 1e-6, base
+    assert abs(base["start"][2]) < 1e-6, base
+    assert abs(base["snap"]["start_m"] - 5.0) < 1e-6, base["snap"]
+    # a pose beyond the lane end is CLAMPED to the end, not extrapolated
+    far = _enter(start=(35.0, 0.0, 0.0))   # lane A ends at x=20
+    cands, _skipped = BC.variants(far, lanes, _bays())
+    assert abs(cands[0]["start"][0] - 20.0) < 1e-6, cands[0]
+    assert abs(cands[0]["start"][2]) < 1e-6, cands[0]
+    # heading follows the lane direction chosen by the pose's travel sense
+    rev = _enter(start=(15.0, 0.0, math.pi))   # travelling towards -x on lane A
+    cands, _skipped = BC.variants(rev, lanes, _bays())
+    assert abs(abs(cands[0]["start"][2]) - math.pi) < 1e-6, cands[0]
+
+
+def test_snap_uses_the_pose_own_lane_not_the_nearest_other_lane():
+    lanes = _lanes() + [
+        {"laneID": u"D", "name": u"D", "points": [(10.0, 4.0), (20.0, 4.0)]},
+    ]
+    # start is nearer to lane D (4 m) than to its own lane A (7 m), but the
+    # group's source lane is A -> snap to A
+    group = _enter(start=(15.0, 7.0, 0.0))
+    cands, _skipped = BC.variants(group, lanes, _bays())
+    assert abs(cands[0]["start"][1]) < 1e-6, cands[0]
+    assert cands[0]["snap"]["start_lane"] == u"A"
