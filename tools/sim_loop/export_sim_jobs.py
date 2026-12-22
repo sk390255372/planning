@@ -129,6 +129,9 @@ def main(argv=None):
                          u"reach_stacker（给了 --qgz 时用工程里的设置）")
     ap.add_argument("--limit", type=int, default=20,
                     help=u"基线推点取前 N 组（队列顺序；0=全部）")
+    ap.add_argument("--indices", default=u"",
+                    help=u"原版派生组的序号（逗号分隔，1 起，见派生顺序），只取这些组作基准；"
+                         u"空=按顺序取 --limit 组")
     ap.add_argument("--kind", default=u"",
                     help=u"只取指定类型的目标：bay / start（逗号分隔；空=全部）。"
                          u"next_bay 动作只对有 bay 的组生效")
@@ -270,14 +273,46 @@ def main(argv=None):
             groups = [g for g in groups if g.get(u"kind") in kinds]
             print(u"按类型过滤 %s：剩 %d 组"
                   % (u",".join(sorted(kinds)), len(groups)))
-        queued = (groups[:args.limit] if args.limit > 0 else list(groups))
+        if args.indices:
+            picked = []
+            for token in args.indices.split(u","):
+                token = token.strip()
+                if not token:
+                    continue
+                try:
+                    idx = int(token)
+                except ValueError:
+                    continue
+                if 1 <= idx <= len(derived):
+                    picked.append(derived[idx - 1])
+            groups = picked
+            print(u"按序号取基准组 %s：%d 组" % (args.indices, len(groups)))
+            queued = list(groups)
+        else:
+            queued = (groups[:args.limit] if args.limit > 0 else list(groups))
         print(u"本批 %d 组" % len(queued))
         actions = _parse_actions(args.actions)
-        candidates, skipped_actions = BC.variants_for(queued, bay_lanes,
-                                                      bay_bays, actions)
-        print(u"候选动作：%d 个（动作网格 %s；未能生成的动作 %d 个）"
+        candidates, skipped_actions = BC.variants_for(
+            queued, bay_lanes, bay_bays, actions,
+            lead_m=MANOEUVRES.lead_for(params))
+        # 位姿预检口径：起点/终点整车（含 0.20 m 余量）碰到约束层的候选不进队列
+        kept = []
+        for cand in candidates:
+            hit = []
+            if not C._pose_clear(cand["start"], params, rings_plan):
+                hit.append(u"起点")
+            if not C._pose_clear(cand["end"], params, rings_plan):
+                hit.append(u"终点")
+            if hit:
+                skipped_actions.append(
+                    (cand.get(u"group_key"), cand.get(u"action"),
+                     u"位姿撞障碍(%s)" % u"/".join(hit)))
+            else:
+                kept.append(cand)
+        candidates = kept
+        print(u"候选动作：%d 个（动作网格 %s；未能生成/被过滤的动作 %d 个）"
               % (len(candidates), actions or u"无", len(skipped_actions)))
-        for key, action, why in skipped_actions[:10]:
+        for key, action, why in skipped_actions[:12]:
             print(u"  跳过 %s %s：%s" % (key, action, why))
         lanes = dict((lane[u"laneID"], {
             u"laneID": lane[u"laneID"], u"pts": lane[u"points"],

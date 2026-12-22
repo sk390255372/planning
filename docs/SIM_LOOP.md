@@ -273,3 +273,13 @@ _scratch_push\run_qgis.bat qgis\port_planner\tools\sim_loop\export_sim_jobs.py ^
   `out\queued_candidates.json` 有 组号→候选 的映射。
 - `exit_last` 终点朝向已修正：吸附到目标 LC 后取**驶离路口**方向（沿 LC 切向），不再
   被 `face_towards(贝位)` 翻向路口（之前 180° 反向导致绕环/ code 7）。
+
+### 候选选点补充（2026-12-22 晚）
+
+- `exit_last` 终点 = 目标 LC 上距路口 `lead`（truck 20 m）且**驶离路口**的点、朝向沿 LC；
+  车道短于 lead 时**夹到车道端点**（不再落到半车道/外推）。`enter_*` 起点同理：路口前
+  `lead`、朝向路口，短车道夹到端点。贝位端（enter 终点 / exit 起点）只做吸附到贝位车道。
+- `start_back / goal_fwd` 超出车道可用范围时整条跳过（`no_room`），不做部分夹取。
+- 导出候选用与「位姿预检」同一口径（`core.mawan._pose_clear`，含 0.20 m 余量）过滤：
+  起点或终点整车撞约束层的候选不进队列（`位姿撞障碍(起点/终点)`）。
+- `--indices 24,40,49,77`：按原版派生组序号挑基准组（不按顺序取前 N 组）。

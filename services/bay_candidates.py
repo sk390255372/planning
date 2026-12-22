@@ -104,7 +104,10 @@ def _start_back(group, lanes, delta):
         heading = None
     _start, _end, lane_heading = lane_geom
     length = math.hypot(_end[0] - _start[0], _end[1] - _start[1]) or 1.0
-    new_along = max(0.0, min(length, new_along))
+    clamped = max(0.0, min(length, new_along))
+    if abs(clamped - new_along) > 1e-6 or abs(clamped - along) < float(delta) - 1e-6:
+        return None, u"no_room"
+    new_along = clamped
     if abs(new_along - along) < MIN_MOVE_M:
         return None, u"no_room"
     point, lane_h, _l = BM._along(lane_geom, new_along)
@@ -129,7 +132,10 @@ def _goal_fwd(group, lanes, delta):
     new_along, _sign = _signed_step(lane_geom, along, end[2], delta)
     _start, _end, _lh = lane_geom
     length = math.hypot(_end[0] - _start[0], _end[1] - _start[1]) or 1.0
-    new_along = max(0.0, min(length, new_along))
+    clamped = max(0.0, min(length, new_along))
+    if abs(clamped - new_along) > 1e-6 or abs(clamped - along) < float(delta) - 1e-6:
+        return None, u"no_room"
+    new_along = clamped
     if abs(new_along - along) < MIN_MOVE_M:
         return None, u"no_room"
     point, _lh2, _l = BM._along(lane_geom, new_along)
@@ -211,6 +217,55 @@ def snap_to_lane(pose, lane_points):
     return [px, py, h], d
 
 
+def _polyline_lengths(pts):
+    """Cumulative arc length at each vertex and the total length."""
+    lens = [0.0]
+    for i in range(1, len(pts)):
+        lens.append(lens[-1] + math.hypot(float(pts[i][0]) - float(pts[i - 1][0]),
+                                          float(pts[i][1]) - float(pts[i - 1][1])))
+    return lens
+
+
+def _project_along(pts, point):
+    """(along_m, distance_m) of ``point`` on the polyline ``pts``."""
+    best = None
+    lens = _polyline_lengths(pts)
+    for i in range(len(pts) - 1):
+        ax, ay = float(pts[i][0]), float(pts[i][1])
+        bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        if l2 <= 1e-12:
+            continue
+        t = max(0.0, min(1.0, ((point[0] - ax) * vx + (point[1] - ay) * vy) / l2))
+        px, py = ax + t * vx, ay + t * vy
+        d = math.hypot(point[0] - px, point[1] - py)
+        if best is None or d < best[0]:
+            best = (d, lens[i] + t * math.sqrt(l2))
+    if best is None:
+        return 0.0, 0.0
+    return best[1], best[0]
+
+
+def _pose_at_along(pts, along, direction):
+    """Pose at arc length ``along`` heading in ``direction`` (+1 / -1 along)."""
+    lens = _polyline_lengths(pts)
+    total = lens[-1]
+    along = max(0.0, min(total, float(along)))
+    for i in range(len(pts) - 1):
+        if lens[i + 1] >= along - 1e-9 or i == len(pts) - 2:
+            ax, ay = float(pts[i][0]), float(pts[i][1])
+            bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+            seg = lens[i + 1] - lens[i]
+            t = 0.0 if seg <= 1e-12 else max(0.0, min(1.0, (along - lens[i]) / seg))
+            px, py = ax + (bx - ax) * t, ay + (by - ay) * t
+            h = math.atan2(by - ay, bx - ax)
+            if direction < 0:
+                h = ((h + math.pi + math.pi) % (2.0 * math.pi)) - math.pi
+            return [px, py, h]
+    return [float(pts[-1][0]), float(pts[-1][1]), 0.0]
+
+
 def _closest_on_polyline(pts, point):
     """Closest point (x, y) on a polyline to ``point``."""
     best = None
@@ -231,7 +286,7 @@ def _closest_on_polyline(pts, point):
     return best[1], best[2]
 
 
-def snap_group(group, lanes_by_id):
+def snap_group(group, lanes_by_id, lead_m=BM.LEAD_M):
     """The group with start and end snapped to their own lanes.
 
     Which lane each end belongs to follows the original derivation:
@@ -259,30 +314,47 @@ def snap_group(group, lanes_by_id):
                                    lane.get("points") or lane.get("coords") or [])
         out[end] = pose
         info[end + "_m"] = moved
-    # exit_last END heading: the derived pose was flipped towards the bay by
-    # derive_with_links' face_towards(pose, bay) -- i.e. the end pose on the
-    # outgoing LC pointed back at the junction, 180 deg opposite the lane's
-    # travel direction (the planner then had to loop to arrive that way).
-    # The travel direction after leaving the bay is ALONG the outgoing lane,
-    # AWAY from the junction = the lane tangent, which is the flipped heading.
+    # exit_last END: on the outgoing LC, lead_m from the junction, heading
+    # ALONG the lane AWAY from the junction.  derive_with_links' _pose_away
+    # falls back to HALF the lane when the lane is shorter than the lead and
+    # then face_towards(bay) flips the heading back towards the junction; both
+    # were wrong.  Here the position is clamped to the FAR lane END instead
+    # (never extrapolated past the lane, never left mid-curve).
     if group.get("kind") == u"exit_last":
         lane = lanes_by_id.get(end_lane)
         pts = ((lane or {}).get("points") or (lane or {}).get("coords") or ())
-        if len(pts) >= 2 and out.get("start") and out.get("end"):
-            jx, jy = _closest_on_polyline(pts, (out["start"][0], out["start"][1]))
-            dx = out["end"][0] - jx
-            dy = out["end"][1] - jy
-            if math.hypot(dx, dy) > 0.05:
-                away = math.atan2(dy, dx)
-                if math.cos(out["end"][2] - away) < 0.0:
-                    out["end"][2] = ((out["end"][2] + math.pi + math.pi)
-                                     % (2.0 * math.pi)) - math.pi
-                    info["end_heading_fixed"] = True
+        if len(pts) >= 2 and out.get("start"):
+            total = _polyline_lengths(pts)[-1]
+            along_j, _d = _project_along(pts, (out["start"][0], out["start"][1]))
+            if along_j <= total * 0.5:
+                direction = 1.0
+                along_goal = min(total, along_j + lead_m)
+            else:
+                direction = -1.0
+                along_goal = max(0.0, along_j - lead_m)
+            out["end"] = _pose_at_along(pts, along_goal, direction)
+            info["end_heading_fixed"] = True
+    # enter_* START: on the incoming LC, lead_m BEFORE the junction heading
+    # towards it; clamped to the far lane END when the lane is shorter than the
+    # lead (the original fallback extrapolated past the lane end onto the FE).
+    if group.get("kind") in (u"enter_1", u"enter_2"):
+        lane = lanes_by_id.get(start_lane)
+        pts = ((lane or {}).get("points") or (lane or {}).get("coords") or ())
+        if len(pts) >= 2 and out.get("end"):
+            total = _polyline_lengths(pts)[-1]
+            along_j, _d = _project_along(pts, (out["end"][0], out["end"][1]))
+            if along_j >= total * 0.5:
+                along_start = max(0.0, along_j - lead_m)
+                direction = 1.0        # travelling +along towards the junction
+            else:
+                along_start = min(total, along_j + lead_m)
+                direction = -1.0       # travelling -along towards the junction
+            out["start"] = _pose_at_along(pts, along_start, direction)
     out["snap"] = info
     return out, info
 
 
-def variants(group, lanes, bays, actions=DEFAULT_ACTIONS):
+def variants(group, lanes, bays, actions=DEFAULT_ACTIONS, lead_m=BM.LEAD_M):
     """(candidates, skipped) for one derived group; candidates[0] is base.
 
     Every candidate's start/end is first SNAPPED onto its own LC
@@ -292,7 +364,7 @@ def variants(group, lanes, bays, actions=DEFAULT_ACTIONS):
     """
     lanes_by_id = _lanes_by_id(lanes)
     key = group_key(group)
-    snapped, snap_info = snap_group(group, lanes_by_id)
+    snapped, snap_info = snap_group(group, lanes_by_id, lead_m=lead_m)
     base = _copy_group(snapped, {"kind": u"base"})
     base["candidate_id"] = candidate_id(key, base)
     base["group_key"] = key
@@ -317,11 +389,11 @@ def variants(group, lanes, bays, actions=DEFAULT_ACTIONS):
     return out, skipped
 
 
-def variants_for(groups, lanes, bays, actions=DEFAULT_ACTIONS):
+def variants_for(groups, lanes, bays, actions=DEFAULT_ACTIONS, lead_m=BM.LEAD_M):
     all_candidates = []
     all_skipped = []
     for group in groups or ():
-        cands, skipped = variants(group, lanes, bays, actions)
+        cands, skipped = variants(group, lanes, bays, actions, lead_m=lead_m)
         all_candidates.extend(cands)
         for action, why in skipped:
             all_skipped.append((group_key(group), action, why))

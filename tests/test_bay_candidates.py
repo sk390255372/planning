@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
-"""bay_candidates: action grid around one 原版入栏规划器 group."""
+"""bay_candidates: action grid around one 原版入栏规划器 group.
+
+Snapping/lead rule under test: every start/end lies ON its own LC and heads
+along the LC: exit end = lead_m from the junction along the outgoing lane away
+from it (clamped to the lane END when the lane is shorter than the lead);
+enter start = lead_m before the junction on the incoming lane, heading towards
+it (clamped to the lane end); bay ends are the bay point projected onto the
+bay lane.
+"""
 import math
 
 from port_planner.services import bay_candidates as BC
 
 
-def _lanes():
+def _lanes(c_end=100.0, a_end=40.0):
     return [
-        {"laneID": u"A", "name": u"A", "points": [(0.0, 0.0), (20.0, 0.0)]},
+        {"laneID": u"A", "name": u"A", "points": [(0.0, 0.0), (a_end, 0.0)]},
         {"laneID": u"B", "name": u"B", "points": [(20.0, 0.0), (60.0, 0.0)]},
-        {"laneID": u"C", "name": u"C", "points": [(60.0, 0.0), (80.0, 0.0)]},
+        {"laneID": u"C", "name": u"C", "points": [(60.0, 0.0), (c_end, 0.0)]},
     ]
 
 
@@ -33,26 +41,28 @@ def _exit(lane=u"B", bay=u"B3", start=(50.0, 0.0, 0.0), end=(65.0, 0.0, 0.0),
 def test_base_first_for_enter_and_exit():
     lanes = _lanes()
     for group in (_enter(), _exit()):
-        cands, skipped = BC.variants(group, lanes, _bays())
+        cands, _skipped = BC.variants(group, lanes, _bays())
         assert cands[0]["action"] == {"kind": u"base"}
-        assert cands[0]["start"] == group["start"]
-        assert cands[0]["end"] == group["end"]
         assert cands[0]["candidate_id"].endswith(u"|base")
 
 
-def test_enter_start_back_and_goal_fwd_move_along_their_lanes():
+def test_enter_start_is_lead_before_junction_on_its_own_lane():
+    """Lane A runs 0..40, junction (closest to bay B1 at x=30) at x=30 ->
+    start = 30 - 20 = x=10, heading +x (towards the junction)."""
     lanes = _lanes()
     group = _enter()
     cands, _skipped = BC.variants(group, lanes, _bays())
+    base = cands[0]
+    assert abs(base["start"][0] - 10.0) < 1e-6 and abs(base["start"][1]) < 1e-6, base
+    assert abs(base["start"][2]) < 1e-6, base
+    assert abs(base["end"][0] - 30.0) < 1e-6, base
     by_id = dict((c["candidate_id"], c) for c in cands)
-    key = cands[0]["group_key"]
+    key = base["group_key"]
     assert key == u"BAY:A>B#enter_1:B1", key
     back = by_id[u"%s|start_back%+g" % (key, 2.0)]
-    assert abs(back["start"][0] - 13.0) < 1e-6, back
-    assert abs(back["start"][2]) < 1e-6, back        # faces the bay
+    assert abs(back["start"][0] - 8.0) < 1e-6, back
     fwd = by_id[u"%s|goal_fwd%+g" % (key, 10.0)]
-    assert abs(fwd["end"][0] - 40.0) < 1e-6, fwd     # from x=30 to x=40
-    assert fwd["start"] == group["start"]
+    assert abs(fwd["end"][0] - 40.0) < 1e-6, fwd      # bay x=30 -> x=40 on B
 
 
 def test_enter_next_bay_goes_to_the_following_bay():
@@ -64,7 +74,6 @@ def test_enter_next_bay_goes_to_the_following_bay():
     nxt = by_id[u"%s|next_bay" % (key,)]
     assert abs(nxt["end"][0] - 40.0) < 1e-6, nxt
     assert nxt["bay"] == u"B2"
-    # last bay -> no next bay, reported not clamped
     cands2, skipped2 = BC.variants(_enter(bay=u"B3", end=(50.0, 0.0, 0.0)),
                                    lanes, _bays(),
                                    actions=((u"next_bay", None),))
@@ -72,29 +81,59 @@ def test_enter_next_bay_goes_to_the_following_bay():
     assert skipped2[0][1] == u"no_next_bay"
 
 
-def test_exit_actions_and_next_bay_not_offered():
+def test_exit_end_follows_lead_along_outgoing_lane_away_from_junction():
+    """Lane C runs 60..100, junction at 60 -> goal 20 m along = x=80, +x."""
     lanes = _lanes()
     group = _exit()
     cands, skipped = BC.variants(group, lanes, _bays())
+    base = cands[0]
     by_id = dict((c["candidate_id"], c) for c in cands)
-    key = cands[0]["group_key"]
+    key = base["group_key"]
     assert key == u"BAY:B>C#exit_last:B3", key
+    assert abs(base["end"][0] - 80.0) < 1e-3, base
+    assert abs(base["end"][2]) < 1e-6, base
     back = by_id[u"%s|start_back%+g" % (key, 2.0)]
     assert abs(back["start"][0] - 48.0) < 1e-6, back
     fwd = by_id[u"%s|goal_fwd%+g" % (key, 10.0)]
-    assert abs(fwd["end"][0] - 75.0) < 1e-6, fwd     # from x=65 to x=75 on lane C
+    assert abs(fwd["end"][0] - 90.0) < 1e-3, fwd
     assert not any(cid.endswith(u"|next_bay") for cid in by_id), by_id
     assert any(a["kind"] == u"next_bay" and why == u"not_enter"
                for a, why in skipped), skipped
 
 
+def test_exit_end_is_clamped_to_lane_end_when_lane_is_shorter_than_lead():
+    """C only 10 m long: the goal goes to the lane's far END (x=70), never to
+    half the lane nor extrapolated past it."""
+    lanes = _lanes(c_end=70.0)
+    cands, _skipped = BC.variants(_exit(), lanes, _bays())
+    base = cands[0]
+    assert abs(base["end"][0] - 70.0) < 1e-6, base
+    assert abs(base["end"][2]) < 1e-6, base
+
+
+def test_enter_start_is_clamped_to_lane_end_when_lane_is_shorter_than_lead():
+    lanes = _lanes(a_end=10.0)          # lane A only 10 m
+    cands, _skipped = BC.variants(_enter(), lanes, _bays())
+    base = cands[0]
+    assert abs(base["start"][0] - 0.0) < 1e-6, base      # far end of A
+    assert abs(base["start"][2]) < 1e-6, base            # heading +x to junction
+
+
+def test_off_lane_bay_point_is_snapped_onto_the_bay_lane():
+    bays = _bays()
+    bays[0]["y"] = 0.12                 # BP point 12 cm off the lane line
+    cands, _skipped = BC.variants(_enter(end=(30.0, 0.12, 0.0)), _lanes(), bays)
+    base = cands[0]
+    assert abs(base["end"][0] - 30.0) < 1e-6 and abs(base["end"][1]) < 1e-6, base
+    assert abs(base["snap"]["end_m"] - 0.12) < 1e-6, base["snap"]
+
+
 def test_no_room_is_skipped_not_clamped():
     lanes = _lanes()
-    # start at the very start of lane A: cannot go back
-    group = _enter(start=(0.1, 0.0, 0.0))
+    group = _enter()
     cands, skipped = BC.variants(group, lanes, _bays(),
-                                 actions=((u"start_back", 2.0),))
-    assert len(cands) == 1, cands
+                                 actions=((u"start_back", 30.0),))
+    assert len(cands) == 1, cands        # start at x=10; 30 m back would be x=-20
     assert skipped[0][1] == u"no_room"
 
 
@@ -103,50 +142,3 @@ def test_group_keys_unique_per_kind_and_bay():
     b = BC.group_key(_enter(kind=u"enter_2", bay=u"B2"))
     c = BC.group_key(_exit())
     assert len(set([a, b, c])) == 3, (a, b, c)
-
-
-def test_off_lane_pose_is_snapped_onto_its_lane_with_lane_heading():
-    """The operator rule: selection points snap to LC; never extrapolated."""
-    lanes = _lanes()
-    # start 5 m off lane A's centre line; heading agrees with lane A
-    group = _enter(start=(15.0, 5.0, 0.0))
-    cands, _skipped = BC.variants(group, lanes, _bays())
-    base = cands[0]
-    assert abs(base["start"][0] - 15.0) < 1e-6 and abs(base["start"][1]) < 1e-6, base
-    assert abs(base["start"][2]) < 1e-6, base
-    assert abs(base["snap"]["start_m"] - 5.0) < 1e-6, base["snap"]
-    # a pose beyond the lane end is CLAMPED to the end, not extrapolated
-    far = _enter(start=(35.0, 0.0, 0.0))   # lane A ends at x=20
-    cands, _skipped = BC.variants(far, lanes, _bays())
-    assert abs(cands[0]["start"][0] - 20.0) < 1e-6, cands[0]
-    assert abs(cands[0]["start"][2]) < 1e-6, cands[0]
-    # heading follows the lane direction chosen by the pose's travel sense
-    rev = _enter(start=(15.0, 0.0, math.pi))   # travelling towards -x on lane A
-    cands, _skipped = BC.variants(rev, lanes, _bays())
-    assert abs(abs(cands[0]["start"][2]) - math.pi) < 1e-6, cands[0]
-
-
-def test_snap_uses_the_pose_own_lane_not_the_nearest_other_lane():
-    lanes = _lanes() + [
-        {"laneID": u"D", "name": u"D", "points": [(10.0, 4.0), (20.0, 4.0)]},
-    ]
-    # start is nearer to lane D (4 m) than to its own lane A (7 m), but the
-    # group's source lane is A -> snap to A
-    group = _enter(start=(15.0, 7.0, 0.0))
-    cands, _skipped = BC.variants(group, lanes, _bays())
-    assert abs(cands[0]["start"][1]) < 1e-6, cands[0]
-    assert cands[0]["snap"]["start_lane"] == u"A"
-
-
-def test_exit_end_heading_points_away_from_the_junction():
-    """exit_last ends on the outgoing lane heading AWAY from the junction (the
-    derived pose pointed back at the bay, 180 deg opposite the lane)."""
-    lanes = _lanes()
-    # derived exit end faces back towards the bay (west) on lane C (which runs
-    # east from the junction at x=60)
-    group = _exit(end=(65.0, 0.0, math.pi))
-    cands, _skipped = BC.variants(group, lanes, _bays())
-    base = cands[0]
-    assert abs(base["end"][0] - 65.0) < 1e-6, base
-    assert abs(abs(base["end"][2])) < 1e-6, base     # +x = away from junction
-    assert base["snap"].get("end_heading_fixed") is True
