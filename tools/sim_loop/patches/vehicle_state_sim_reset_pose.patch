@@ -1,0 +1,57 @@
+--- a/simulate/gazebo/nodes/vehicle_state_sim.py
++++ b/simulate/gazebo/nodes/vehicle_state_sim.py
+@@ -25,7 +25,8 @@
+ import rclpy
+ from rclpy.node import Node
+ from std_msgs.msg import Header, String
+-from geometry_msgs.msg import Point, Pose, Quaternion, TransformStamped
++from geometry_msgs.msg import (Point, Pose, PoseStamped, Quaternion,
++                               TransformStamped)
+ from msf_loc_msgs.msg import LocExpandInfo
+ from visualization_msgs.msg import Marker
+ from port_msgs.msg import (ControlCommand, PlanningTrajectory, VehicleChassis,
+@@ -142,6 +143,10 @@
+             SetEntityState, cfg.get('set_state_service', '/gazebo/set_entity_state'))
+         self.state_busy = False
+         self.last_warn = 0.0
++        # 推点批量验证: /sim/reset_pose 把车辆瞬移到给定位姿(清零速度/轮角),
++        # 供 tools/sim_loop/sim_run_bundle.py 在每条候选路径前复位.
++        self.create_subscription(PoseStamped, '/sim/reset_pose',
++                                 self.cb_reset_pose, 10)
+ 
+         self.create_timer(period, self.on_timer)
+         self.get_logger().info(
+@@ -194,6 +199,33 @@
+         self.x = float(msg.position.x)
+         self.y = float(msg.position.y)
+         self.yaw = float(msg.yaw)
++
++    def cb_reset_pose(self, msg):
++        """瞬移到 msg.pose 的位姿: position.x/y + 四元数 z/w (仅航向)."""
++        self.x = float(msg.pose.position.x)
++        self.y = float(msg.pose.position.y)
++        q = msg.pose.orientation
++        self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
++                              1.0 - 2.0 * (q.y * q.y + q.z * q.z))
++        self.speed = 0.0
++        self.reverse = False
++        self.gear = 1
++        self.traj_type = 0
++        self.front_steer = 0.0
++        self.rear_steer = 0.0
++        self.cmd_front_steer = 0.0
++        self.cmd_rear_steer = 0.0
++        self.steer_history.clear()
++        self.last_time = None
++        self.get_logger().info(
++            'reset_pose -> x=%.3f y=%.3f yaw=%.3f'
++            % (self.x, self.y, self.yaw))
++        if self.source == 'integrate':
++            self._publish_loc(0.0, 0.0)
++            self._publish_chassis(0.0)
++        self._send_pose()
++        self._publish_marker()
++        self._publish_tf()
+ 
+     # ------------------------------------------------------------ 运动学
+     def _integrate(self, dt):
